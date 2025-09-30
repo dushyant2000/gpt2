@@ -3,9 +3,10 @@ from dataclasses import dataclass
 import time
 import inspect
 import math
+from tqdm import tqdm
 
 class TrainerConfig:
-    max_epochs = 10
+    num_epochs = 1
     batch_size = 4
     sequence_len = 32
     tokens_batch_size = 2048
@@ -25,15 +26,11 @@ class TrainerConfig:
 
 class Trainer:
 
-    def __init__(self, model, config, dataloader):
+    def __init__(self, model, config, dataloader, device):
         self.model = model
         self.config = config
         self.dataloader = dataloader
-        self.device = (
-            "mps" if torch.backends.mps.is_available()
-            else "cuda" if torch.cuda.is_available()
-            else "cpu"
-        )
+        self.device = device
 
     # weight decay -> gradient descent with L2 normalization
     # done for regularization and generalization
@@ -83,32 +80,35 @@ class Trainer:
 
     def train(self):
         optimizer = self.configure_optimizers(weight_decay=self.config.weight_decay, learning_rate=self.config.learning_rate, device_type=torch.device(self.device).type)
-        for step in range(self.config.max_epochs):
+        for epoch in range(self.config.num_epochs):
             t0 = time.time()
             loss_accum = 0.0
             # you don’t clear the .grad buffers before the next forward–backward pass, you’ll end up adding the new gradients on top of the old ones.
             # That means updates will be based on stale + fresh gradients, which is almost never what you want (unless explicitly doing gradient accumulation).
             optimizer.zero_grad() 
-            
-            for micro_step in range(self.config.grad_accum_steps):
-                x, y = self.dataloader.next_batch()
+            for step, (x, y) in enumerate(self.dataloader):
                 x, y = x.to(self.device), y.to(self.device)
                 logits, loss = self.model(x, y)
                 loss /= self.config.grad_accum_steps
                 loss_accum += loss.detach()
                 loss.backward()
-            
-            # clipping grad norm -> take sum of square of gradient of all model params then sq root of that sum. If that exceeds the threshold then scale down the gradients
-            # you don't want to destabilize your training if your gradients are large because of a bad data batch
-            norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0) 
 
-            lr = self.get_lr(step)
-            for param_group in optimizer.param_groups:
-                param_group['lr'] = lr
-            optimizer.step()
-            
-            # torch.cuda.synchronize()    # pauses the execution till the gpus finish their execution
-            t1 = time.time()
-            dt = (t1-t0)*1000
-            tokens_per_sec = (self.config.batch_size * self.config.sequence_len * self.config.grad_accum_steps) / (t1-t0)
-            print(f"step: {step} | loss_accum: {loss_accum.item():.6f} | lr: {lr:.6f} | norm: {norm:.6f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+                if (step+1)%self.config.grad_accum_steps == 0:
+                    # clipping grad norm -> take sum of square of gradient of all model params then sq root of that sum. If that exceeds the threshold then scale down the gradients
+                    # you don't want to destabilize your training if your gradients are large because of a bad data batch
+                    norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0) 
+
+                    lr = self.get_lr(step)
+                    for param_group in optimizer.param_groups:
+                        param_group['lr'] = lr
+                    optimizer.step()
+                
+                    # torch.cuda.synchronize()    # pauses the execution till the gpus finish their execution
+                    t1 = time.time()
+                    dt = (t1-t0)*1000
+                    tokens_per_sec = (self.config.batch_size * self.config.sequence_len * self.config.grad_accum_steps) / (t1-t0)
+                    print(f"epoch: {epoch} | iter: {step} | loss_accum: {loss_accum.item():.6f} | lr: {lr:.6f} | norm: {norm:.6f} | dt: {dt:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+
+                    t0 = time.time()
+                    loss_accum = 0.0
+                    optimizer.zero_grad() 
